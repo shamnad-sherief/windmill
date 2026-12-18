@@ -949,6 +949,10 @@ pub async fn update_flow_status_after_job_completion_internal(
                 flow_jobs_duration,
                 ..
             } if *parallel => {
+                // Each parallel completion also clears the flow's ping. The ping update rides in
+                // an unreferenced data-modifying CTE, which Postgres runs after the main UPDATE,
+                // so the status row is still locked before the runtime row, the order the two
+                // separate statements took.
                 let (nindex, len) = match (iterator, branchall) {
                     (Some(FlowIterator { itered, itered_len, .. }), _) => {
                         let position = if flow_jobs_success.is_some() {
@@ -959,7 +963,7 @@ pub async fn update_flow_status_after_job_completion_internal(
 
                         let nindex = if let Some(position) = position {
                              sqlx::query_scalar!(
-                                 "
+                                 "WITH ping AS (UPDATE v2_job_runtime SET ping = NULL WHERE id = $2)
                                  UPDATE v2_job_status SET flow_status = 
                                     JSONB_SET(JSONB_SET(JSONB_SET(JSONB_SET(
                                             flow_status, 
@@ -978,7 +982,8 @@ pub async fn update_flow_status_after_job_completion_internal(
                              )
                          } else {
                              sqlx::query_scalar!(
-                                 "UPDATE v2_job_status SET
+                                 "WITH ping AS (UPDATE v2_job_runtime SET ping = NULL WHERE id = $2)
+                                 UPDATE v2_job_status SET
                                      flow_status = JSONB_SET(
                                          flow_status,
                                          ARRAY['modules', $1::TEXT, 'iterator', 'index'],
@@ -1059,7 +1064,8 @@ pub async fn update_flow_status_after_job_completion_internal(
 
                         let nindex = if let Some(position) = position {
                              sqlx::query_scalar!(
-                                 "UPDATE v2_job_status SET flow_status = 
+                                 "WITH ping AS (UPDATE v2_job_runtime SET ping = NULL WHERE id = $2)
+                                 UPDATE v2_job_status SET flow_status = 
                                  CASE 
                                  WHEN flow_status->'modules'->$1::int->'flow_jobs_duration' IS NOT NULL THEN
                                     JSONB_SET(
@@ -1089,7 +1095,8 @@ pub async fn update_flow_status_after_job_completion_internal(
                              )
                          } else {
                              sqlx::query_scalar!(
-                                 "UPDATE v2_job_status SET
+                                 "WITH ping AS (UPDATE v2_job_runtime SET ping = NULL WHERE id = $2)
+                                 UPDATE v2_job_status SET
                                      flow_status = JSONB_SET(
                                          flow_status,
                                          ARRAY['modules', $1::TEXT, 'branchall', 'branch'],
@@ -1115,10 +1122,6 @@ pub async fn update_flow_status_after_job_completion_internal(
                         "unexpected status for parallel module"
                     )))?,
                 };
-                // reset ping after updating flow status:
-                let _ = sqlx::query!("UPDATE v2_job_runtime SET ping = NULL WHERE id = $1", flow)
-                    .execute(&mut *tx)
-                    .await?;
                 if nindex == len {
                     let success_and_durations =  match sqlx::query!(
                         "SELECT flow_status->'modules'->$2::int->'flow_jobs_success' as \"flow_jobs_success: Json<Vec<Option<bool>>>\", flow_status->'modules'->$2::int->'flow_jobs_duration' as \"flow_jobs_duration: Json<FlowJobsDuration>\"
